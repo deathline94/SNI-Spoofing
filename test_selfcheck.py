@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from sni_spoof.main import find_tls_sni_split_offset, load_config, relay_pair
+from sni_spoof.utils.network_tools import get_physical_interface_ipv4_and_index
 import watcher
 
 
@@ -83,9 +84,24 @@ def test_should_run_and_test_window() -> None:
         fresh_mtime = fresh_test.stat().st_mtime
         needed, reason = watcher.should_run(bin_configs, 40443, start_time_ns, fresh_mtime + 1.0, cache)
         assert needed and reason == "configTest_new.json"
+        assert "__dir_scan__" in cache
+
+        needed, reason = watcher.should_run(bin_configs, 40443, start_time_ns, fresh_mtime + 2.0, cache)
+        assert needed and reason == "configTest_new.json"
 
         needed, _ = watcher.should_run(bin_configs, 40443, start_time_ns, fresh_mtime + 26.0, cache)
         assert not needed
+
+        fresh_test.unlink()
+        time.sleep(0.06)
+        newer_test = bin_configs / "configTest_newer.json"
+        newer_test.write_text(
+            json.dumps({"outbounds": [{"settings": {"address": "127.0.0.1", "port": 40443}}]}),
+            encoding="utf-8",
+        )
+        newer_mtime = newer_test.stat().st_mtime
+        needed, reason = watcher.should_run(bin_configs, 40443, start_time_ns, newer_mtime + 1.0, cache)
+        assert needed and reason == "configTest_newer.json"
 
 
 async def _run_relay_loop_check() -> None:
@@ -239,6 +255,13 @@ def test_process_tracker() -> None:
         tracker.close()
     assert tracker._handle is None
 
+    missing = watcher.ProcessTracker("__nonexistent_sni_test_process__.exe", miss_cooldown_sec=5.0)
+    assert missing.is_running() is False
+    first_miss = missing._last_miss_mono
+    assert first_miss > 0.0
+    assert missing.is_running() is False
+    assert missing._last_miss_mono == first_miss
+
 
 def test_interface_change_detection() -> None:
     assert watcher.should_restart_for_interface_change("10.88.0.108", "192.168.0.2") is True
@@ -263,6 +286,25 @@ def test_base_python_imports_pydivert() -> None:
     assert res.returncode == 0, f"Base python failed importing pydivert: {res.stderr}"
 
 
+def test_physical_interface_skips_tun() -> None:
+    ip, if_idx = get_physical_interface_ipv4_and_index("188.114.98.0")
+    assert ip and not ip.startswith(("172.18.0.", "172.19.0.", "198.18.")), f"Unexpected TUN IP: {ip}"
+    assert if_idx > 0, f"Expected positive interface index, got {if_idx}"
+
+
+def test_parse_clients_arg() -> None:
+    parsed = watcher.parse_clients_arg(
+        [
+            r"PattN.exe=C:\Program Files\PattN-windows-64",
+            r"v2rayN.exe=C:\Program Files\v2rayN-windows-64",
+        ],
+        r"C:\Program Files\PattN-windows-64",
+    )
+    assert len(parsed) == 2
+    assert parsed[0][0] == "PattN.exe" and parsed[0][1].name == "PattN-windows-64"
+    assert parsed[1][0] == "v2rayN.exe" and parsed[1][1].name == "v2rayN-windows-64"
+
+
 if __name__ == "__main__":
     test_outbound_matchers()
     test_should_run_and_test_window()
@@ -272,4 +314,6 @@ if __name__ == "__main__":
     test_process_tracker()
     test_interface_change_detection()
     test_base_python_imports_pydivert()
+    test_physical_interface_skips_tun()
+    test_parse_clients_arg()
     print("ALL SELF-CHECKS PASSED")

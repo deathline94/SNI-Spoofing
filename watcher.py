@@ -126,8 +126,10 @@ def _find_process_pid(exe_name: str) -> int | None:
 class ProcessTracker:
     """Tracks whether a named process is running using a cached SYNCHRONIZE handle."""
 
-    def __init__(self, exe_name: str = "PattN.exe"):
+    def __init__(self, exe_name: str = "PattN.exe", miss_cooldown_sec: float = 1.5):
         self.exe_name = exe_name
+        self._miss_cooldown_sec = miss_cooldown_sec
+        self._last_miss_mono: float = 0.0
         self._handle = None
         self._pid: int | None = None
 
@@ -137,10 +139,16 @@ class ProcessTracker:
                 return True
             self.close()
 
-        pid = _find_process_pid(self.exe_name)
-        if pid is None:
+        now_mono = time.monotonic()
+        if self._last_miss_mono and (now_mono - self._last_miss_mono) < self._miss_cooldown_sec:
             return False
 
+        pid = _find_process_pid(self.exe_name)
+        if pid is None:
+            self._last_miss_mono = now_mono
+            return False
+
+        self._last_miss_mono = 0.0
         handle = _kernel32.OpenProcess(SYNCHRONIZE, False, pid)
         if handle:
             if _kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT:
@@ -149,10 +157,14 @@ class ProcessTracker:
                 return True
             _kernel32.CloseHandle(handle)
             # Handle may have exited right during OpenProcess; re-scan once for a replacement instance.
-            return _find_process_pid(self.exe_name) is not None
+            if _find_process_pid(self.exe_name) is not None:
+                return True
+            self._last_miss_mono = time.monotonic()
+            return False
         return True
 
     def close(self) -> None:
+        self._last_miss_mono = 0.0
         if self._handle:
             _kernel32.CloseHandle(self._handle)
             self._handle = None
@@ -212,7 +224,7 @@ def config_needs_sni(path: Path, listen_port: int, cache: dict[str, tuple[int, i
         return prev[3]
 
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
     except (PermissionError, OSError, json.JSONDecodeError):
         return prev[3] if prev and prev[2] == listen_port else False
@@ -227,14 +239,38 @@ def should_run(
     listen_port: int,
     start_time_ns: int,
     now_ts: float,
-    cache: dict[str, tuple[int, int, int, bool]],
+    cache: dict[str, tuple],
     test_window_sec: float = TEST_WINDOW_SEC,
 ) -> tuple[bool, str]:
     for active_name in ("config.json", "configPre.json"):
         if config_needs_sni(bin_configs_dir / active_name, listen_port, cache):
             return True, active_name
 
+    try:
+        dir_mtime_ns = os.stat(bin_configs_dir).st_mtime_ns
+    except OSError:
+        return False, ""
+
+    now_ns = int(now_ts * 1_000_000_000)
+    prev_dir = cache.get("__dir_scan__")
+    if (
+        prev_dir
+        and prev_dir[0] == dir_mtime_ns
+        and prev_dir[1] == listen_port
+        and dir_mtime_ns < (now_ns - 50_000_000)
+    ):
+        match_path, match_name, match_mtime = prev_dir[2], prev_dir[3], prev_dir[4]
+        if match_path is None:
+            return False, ""
+        if (now_ts - match_mtime) <= test_window_sec and config_needs_sni(
+            Path(match_path), listen_port, cache
+        ):
+            return True, match_name
+        cache["__dir_scan__"] = (dir_mtime_ns, listen_port, None, "", 0.0)
+        return False, ""
+
     seen_test_keys: set[str] = set()
+    match_info: tuple[str, str, float] | None = None
     try:
         with os.scandir(bin_configs_dir) as entries:
             for entry in entries:
@@ -251,13 +287,29 @@ def should_run(
                 entry_path = Path(entry.path)
                 seen_test_keys.add(str(entry_path))
                 if config_needs_sni(entry_path, listen_port, cache):
-                    return True, entry.name
+                    match_info = (str(entry_path), entry.name, st.st_mtime)
+                    break
     except OSError:
         pass
 
+    if match_info is not None:
+        cache["__dir_scan__"] = (
+            dir_mtime_ns,
+            listen_port,
+            match_info[0],
+            match_info[1],
+            match_info[2],
+        )
+        return True, match_info[1]
+
+    cache["__dir_scan__"] = (dir_mtime_ns, listen_port, None, "", 0.0)
     active_keys = {str(bin_configs_dir / "config.json"), str(bin_configs_dir / "configPre.json")}
     for cached_key in list(cache.keys()):
-        if cached_key not in active_keys and cached_key not in seen_test_keys:
+        if (
+            cached_key != "__dir_scan__"
+            and cached_key not in active_keys
+            and cached_key not in seen_test_keys
+        ):
             cache.pop(cached_key, None)
 
     return False, ""
@@ -270,7 +322,7 @@ def read_config_meta(config_path: Path) -> tuple[int, str, tuple[int, int] | Non
     except OSError:
         return DEFAULT_LISTEN_PORT, "", None
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
+        with open(config_path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
         port = _to_int_port(data.get("LISTEN_PORT")) or DEFAULT_LISTEN_PORT
         connect_ip = str(data.get("CONNECT_IP", "")).strip()
@@ -338,13 +390,33 @@ def stop_engine(proc: subprocess.Popen | None, logger: logging.Logger, reason: s
             proc.wait(timeout=2.0)
 
 
+def parse_clients_arg(client_args: list[str] | None, pattn_dir: str) -> list[tuple[str, Path]]:
+    clients: list[tuple[str, Path]] = []
+    if client_args:
+        for item in client_args:
+            if "=" not in item:
+                raise ValueError(f"Invalid --client '{item}', expected ExeName=DirPath")
+            exe_name, dir_path = item.split("=", 1)
+            exe_name = exe_name.strip()
+            dir_path = dir_path.strip()
+            if not exe_name or not dir_path:
+                raise ValueError(f"Invalid --client '{item}', expected ExeName=DirPath")
+            clients.append((exe_name, Path(dir_path).resolve()))
+    else:
+        clients.append(("PattN.exe", Path(pattn_dir).resolve()))
+    return clients
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="On-demand headless SNI-Spoofing watcher for PattN")
+    parser = argparse.ArgumentParser(description="On-demand headless SNI-Spoofing watcher for PattN/v2rayN")
     parser.add_argument("--pattn-dir", default=str(DEFAULT_PATTN_DIR))
+    parser.add_argument("--client", action="append", help="ExeName=DirPath (repeatable)")
     args = parser.parse_args()
 
-    pattn_dir = Path(args.pattn_dir).resolve()
-    bin_configs_dir = pattn_dir / "binConfigs"
+    clients = [
+        (exe_name, client_dir / "binConfigs", ProcessTracker(exe_name), {})
+        for exe_name, client_dir in parse_clients_arg(args.client, args.pattn_dir)
+    ]
 
     logger = setup_logging()
     mutex = acquire_single_instance_mutex()
@@ -363,8 +435,6 @@ def main() -> int:
             signal.signal(sig, _on_signal)
 
     start_time_ns = time.time_ns()
-    cache: dict[str, tuple[int, int, int, bool]] = {}
-    tracker = ProcessTracker("PattN.exe")
     proc: subprocess.Popen | None = None
     running_cfg_sig: tuple[int, int] | None = None
     running_iface = ""
@@ -373,15 +443,16 @@ def main() -> int:
 
     def _cleanup():
         stop_engine(proc, logger, "watcher exit")
-        tracker.close()
+        for _exe, _dir, tracker, _cache in clients:
+            tracker.close()
         if mutex:
             _kernel32.CloseHandle(mutex)
 
     atexit.register(_cleanup)
-    logger.info("Watcher started (monitoring %s)", bin_configs_dir)
+    monitored = ", ".join(f"{exe} -> {bdir}" for exe, bdir, _t, _c in clients)
+    logger.info("Watcher started (monitoring %s)", monitored)
 
     while not stop_requested.is_set():
-        pattn_up = tracker.is_running()
         listen_port, connect_ip, cfg_sig = read_config_meta(SNI_CONFIG_PATH)
 
         if proc is not None and proc.poll() is not None:
@@ -391,12 +462,20 @@ def main() -> int:
             running_iface = ""
             last_crash_at = time.monotonic()
 
+        any_client_up = False
         needed = False
         trigger_reason = ""
-        if pattn_up:
-            needed, trigger_reason = should_run(
-                bin_configs_dir, listen_port, start_time_ns, time.time(), cache
-            )
+        now_ts = time.time()
+        for exe_name, bin_configs_dir, tracker, client_cache in clients:
+            if tracker.is_running():
+                any_client_up = True
+                if not needed:
+                    hit, reason = should_run(
+                        bin_configs_dir, listen_port, start_time_ns, now_ts, client_cache
+                    )
+                    if hit:
+                        needed = True
+                        trigger_reason = f"{exe_name}:{reason}"
 
         if needed:
             if proc is not None and cfg_sig != running_cfg_sig:
@@ -439,17 +518,18 @@ def main() -> int:
                     last_crash_at = time.monotonic()
         else:
             if proc is not None:
-                reason = "PattN closed" if not pattn_up else "active config changed"
+                reason = "clients closed" if not any_client_up else "active config changed"
                 stop_engine(proc, logger, reason)
                 proc = None
                 running_cfg_sig = None
                 running_iface = ""
 
-        stop_requested.wait(0.2 if pattn_up else 1.5)
+        stop_requested.wait(0.25 if any_client_up else 1.5)
 
     stop_engine(proc, logger, "shutdown")
     proc = None
-    tracker.close()
+    for _exe, _dir, tracker, _cache in clients:
+        tracker.close()
     logger.info("Watcher stopped")
     return 0
 

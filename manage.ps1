@@ -13,6 +13,7 @@ param(
 $ErrorActionPreference = "Stop"
 $TaskName = "PattN-SNI-Spoofing-Watcher"
 $RepoDir = $PSScriptRoot
+$InstallDir = "C:\ProgramData\SNI-Spoofing"
 
 function Assert-Admin {
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -58,53 +59,80 @@ function Find-BasePython {
     throw "Python 3.10+ (with python.exe and pythonw.exe) was not found. Install Python 3.10+ from python.org and retry."
 }
 
-function Test-IsPattNDir([string]$Path) {
+function Test-IsClientDir([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Container)) {
         return $false
     }
-    return (Test-Path -LiteralPath (Join-Path $Path "PattN.exe")) -or (Test-Path -LiteralPath (Join-Path $Path "binConfigs"))
+    return (Test-Path -LiteralPath (Join-Path $Path "PattN.exe")) -or
+           (Test-Path -LiteralPath (Join-Path $Path "v2rayN.exe")) -or
+           (Test-Path -LiteralPath (Join-Path $Path "binConfigs"))
 }
 
 function Find-PattNDir([string]$ExplicitDir) {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitDir)) {
         $resolved = (Resolve-Path -LiteralPath $ExplicitDir -ErrorAction Stop).Path
-        if (-not (Test-IsPattNDir $resolved)) {
-            throw "Provided -PattNDir does not look like a PattN folder (missing PattN.exe or binConfigs): $resolved"
+        if (-not (Test-IsClientDir $resolved)) {
+            throw "Provided -PattNDir does not look like a PattN/v2rayN folder (missing PattN.exe, v2rayN.exe, or binConfigs): $resolved"
         }
         return $resolved
     }
 
     if ($RepoDir -match '[\\/]bin[\\/]sni-spoofing$') {
         $grandparent = Split-Path -Parent (Split-Path -Parent $RepoDir)
-        if (Test-IsPattNDir $grandparent) {
+        if (Test-IsClientDir $grandparent) {
             return $grandparent
         }
     }
 
-    $running = Get-Process -Name "PattN*" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $running = Get-Process -Name "PattN*", "v2rayN*" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($running -and $running.Path) {
         $procDir = Split-Path -Parent $running.Path
-        if (Test-IsPattNDir $procDir) {
+        if (Test-IsClientDir $procDir) {
             return $procDir
         }
     }
 
     $probePatterns = @(
         "C:\Program Files\PattN-windows-64",
+        "C:\Program Files\v2rayN-windows-64",
         "C:\Program Files\PattN*",
+        "C:\Program Files\v2rayN*",
         (Join-Path $env:LOCALAPPDATA "PattN*"),
+        (Join-Path $env:LOCALAPPDATA "v2rayN*"),
         (Join-Path $env:USERPROFILE "Desktop\PattN*")
     )
     foreach ($pattern in $probePatterns) {
         $matches = Get-Item -Path $pattern -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer }
         foreach ($m in $matches) {
-            if (Test-IsPattNDir $m.FullName) {
+            if (Test-IsClientDir $m.FullName) {
                 return $m.FullName
             }
         }
     }
 
-    throw "Could not auto-detect your PattN directory. Re-run with -PattNDir `"C:\path\to\PattN-windows-64`"."
+    throw "Could not auto-detect your PattN/v2rayN directory. Re-run with -PattNDir `"C:\path\to\v2rayN-windows-64`"."
+}
+
+function Get-DetectedClients([string]$ExplicitDir) {
+    $candidateDirs = @()
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitDir)) {
+        $candidateDirs += (Resolve-Path -LiteralPath $ExplicitDir -ErrorAction Stop).Path
+    }
+    $candidateDirs += @("C:\Program Files\PattN-windows-64", "C:\Program Files\v2rayN-windows-64")
+    if ($RepoDir -match '[\\/]bin[\\/]sni-spoofing$') {
+        $candidateDirs += (Split-Path -Parent (Split-Path -Parent $RepoDir))
+    }
+
+    $clients = @()
+    foreach ($cDir in ($candidateDirs | Select-Object -Unique)) {
+        if ([string]::IsNullOrWhiteSpace($cDir) -or -not (Test-Path -LiteralPath $cDir -PathType Container)) { continue }
+        foreach ($exe in @("PattN.exe", "v2rayN.exe")) {
+            if (Test-Path -LiteralPath (Join-Path $cDir $exe)) {
+                $clients += [PSCustomObject]@{ Exe = $exe; Dir = $cDir }
+            }
+        }
+    }
+    return $clients
 }
 
 function Stop-SniProcesses {
@@ -113,19 +141,20 @@ function Stop-SniProcesses {
         Stop-ScheduledTask -TaskName $TaskName
     }
     Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe' OR Name = 'python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'bin\\sni-spoofing\\' } |
+        Where-Object { $_.CommandLine -match '(?:ProgramData\\SNI-Spoofing|bin\\sni-spoofing)\\' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
-function Invoke-FastPing([string]$ResolvedPattNDir) {
+function Invoke-FastPing([string]$ResolvedClientDir) {
     Assert-Admin
-    $running = Get-Process -Name "PattN*" -ErrorAction SilentlyContinue
+    $running = Get-Process -Name "PattN*", "v2rayN*" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and ([System.IO.Path]::GetDirectoryName($_.Path) -ieq $ResolvedClientDir) }
     if ($running) {
-        throw "PattN is currently running. Close PattN completely before running 'fast-ping' so it does not overwrite guiNConfig.json on exit."
+        throw "Client in '$ResolvedClientDir' is currently running. Close it completely before running 'fast-ping' so it does not overwrite guiNConfig.json on exit."
     }
-    $cfgPath = Join-Path $ResolvedPattNDir "guiConfigs\guiNConfig.json"
+    $cfgPath = Join-Path $ResolvedClientDir "guiConfigs\guiNConfig.json"
     if (-not (Test-Path -LiteralPath $cfgPath)) {
-        throw "Missing PattN config at $cfgPath"
+        throw "Missing client config at $cfgPath"
     }
     $bakPath = "$cfgPath.bak"
     if (-not (Test-Path -LiteralPath $bakPath)) {
@@ -136,32 +165,39 @@ function Invoke-FastPing([string]$ResolvedPattNDir) {
     $raw = [System.IO.File]::ReadAllText($cfgPath, [System.Text.UTF8Encoding]::new($false))
     $updated = $raw
     if ($updated -match '"SpeedTestPageSize"\s*:') {
-        $updated = [regex]::Replace($updated, '("SpeedTestPageSize"\s*:\s*)(?:null|\d+)', '${1}500')
+        $updated = [regex]::Replace($updated, '("SpeedTestPageSize"\s*:\s*)(?:null|\d+)', '${1}200')
     }
     if ($updated -match '"SpeedTestDelayInterval"\s*:') {
         $updated = [regex]::Replace($updated, '("SpeedTestDelayInterval"\s*:\s*)(?:null|\d+)', '${1}0')
     }
 
     $parsed = $updated | ConvertFrom-Json
-    if ($parsed.SpeedTestItem.SpeedTestPageSize -ne 500 -or $parsed.SpeedTestItem.SpeedTestDelayInterval -ne 0) {
-        $parsed.SpeedTestItem | Add-Member -NotePropertyName "SpeedTestPageSize" -NotePropertyValue 500 -Force
+    if ($parsed.SpeedTestItem.SpeedTestPageSize -ne 200 -or $parsed.SpeedTestItem.SpeedTestDelayInterval -ne 0) {
+        $parsed.SpeedTestItem | Add-Member -NotePropertyName "SpeedTestPageSize" -NotePropertyValue 200 -Force
         $parsed.SpeedTestItem | Add-Member -NotePropertyName "SpeedTestDelayInterval" -NotePropertyValue 0 -Force
         $updated = $parsed | ConvertTo-Json -Depth 20
     }
 
     [System.IO.File]::WriteAllText($cfgPath, $updated, [System.Text.UTF8Encoding]::new($false))
-    Write-Output "Updated $cfgPath (SpeedTestPageSize=500, SpeedTestDelayInterval=0)."
+    Write-Output "Updated $cfgPath (SpeedTestPageSize=200, SpeedTestDelayInterval=0)."
 }
 
 function Invoke-Install {
     Assert-Admin
-    $resolvedPattN = Find-PattNDir $PattNDir
     $py = Find-BasePython
-    $targetDir = Join-Path $resolvedPattN "bin\sni-spoofing"
+    $targetDir = $InstallDir
+    $clients = Get-DetectedClients $PattNDir
+    if ($clients.Count -eq 0) {
+        $fallbackDir = Find-PattNDir $PattNDir
+        $exeGuess = if (Test-Path -LiteralPath (Join-Path $fallbackDir "v2rayN.exe")) { "v2rayN.exe" } else { "PattN.exe" }
+        $clients = @([PSCustomObject]@{ Exe = $exeGuess; Dir = $fallbackDir })
+    }
 
-    Write-Output "PattN directory : $resolvedPattN"
     Write-Output "Python $($py.Version)     : $($py.Python)"
     Write-Output "Install target  : $targetDir"
+    foreach ($c in $clients) {
+        Write-Output "Monitored client: $($c.Exe) -> $($c.Dir)"
+    }
 
     Stop-SniProcesses
     New-Item -ItemType Directory -Force -Path (Join-Path $targetDir "sni_spoof\utils") | Out-Null
@@ -186,8 +222,14 @@ function Invoke-Install {
         Write-Output "Preserved existing config: $targetCfg"
     }
 
+    $targetLog = Join-Path $targetDir "sni-spoofing.log"
+    if (-not (Test-Path -LiteralPath $targetLog)) {
+        New-Item -ItemType File -Path $targetLog -Force | Out-Null
+    }
+
     $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     & icacls $targetCfg /grant "${userId}:(M)" | Out-Null
+    & icacls $targetLog /grant "${userId}:(M)" | Out-Null
 
     $venvDir = Join-Path $targetDir "venv"
     $venvSite = Join-Path $venvDir "Lib\site-packages"
@@ -209,8 +251,28 @@ function Invoke-Install {
         if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
     }
 
+    # Create per-file symlinks in each client's bin\sni-spoofing so config/log/manager are easy to find
+    # and survive client app updates without putting the runtime/venv inside app folders.
+    foreach ($cDir in ($clients | Select-Object -ExpandProperty Dir -Unique)) {
+        $stubDir = Join-Path $cDir "bin\sni-spoofing"
+        New-Item -ItemType Directory -Force -Path $stubDir | Out-Null
+        foreach ($linkName in @("config.json", "sni-spoofing.log", "manage.ps1")) {
+            $linkPath = Join-Path $stubDir $linkName
+            $linkTarget = Join-Path $targetDir $linkName
+            if (Test-Path -LiteralPath $linkPath) {
+                Remove-Item -LiteralPath $linkPath -Force
+            }
+            New-Item -ItemType SymbolicLink -Path $linkPath -Target $linkTarget -Force | Out-Null
+        }
+        Write-Output "Linked visible files in: $stubDir"
+    }
+
     $watcherPath = Join-Path $targetDir "watcher.py"
-    $actionArgs = "`"$watcherPath`" --pattn-dir `"$resolvedPattN`""
+    $clientSpecs = @()
+    foreach ($c in $clients) {
+        $clientSpecs += "--client `"$($c.Exe)=$($c.Dir)`""
+    }
+    $actionArgs = "`"$watcherPath`" " + ($clientSpecs -join " ")
     $action = New-ScheduledTaskAction -Execute $py.PythonW -Argument $actionArgs -WorkingDirectory $targetDir
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
     $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Highest
@@ -228,14 +290,16 @@ function Invoke-Install {
         -Trigger $trigger `
         -Principal $principal `
         -Settings $settings `
-        -Description "On-demand headless SNI-Spoofing watcher for PattN" `
+        -Description "On-demand headless SNI-Spoofing watcher for PattN and v2rayN" `
         -Force | Out-Null
 
     Start-ScheduledTask -TaskName $TaskName
     Write-Output "Installed and started Scheduled Task '$TaskName'."
 
     if ($FastPing) {
-        Invoke-FastPing $resolvedPattN
+        foreach ($cDir in ($clients | Select-Object -ExpandProperty Dir -Unique)) {
+            Invoke-FastPing $cDir
+        }
     }
 }
 
@@ -251,8 +315,7 @@ function Invoke-Uninstall {
     }
 
     if ($Purge) {
-        $resolvedPattN = Find-PattNDir $PattNDir
-        $targetDir = Join-Path $resolvedPattN "bin\sni-spoofing"
+        $targetDir = $InstallDir
         $srcFull = [System.IO.Path]::GetFullPath($RepoDir).TrimEnd('\')
         $dstFull = [System.IO.Path]::GetFullPath($targetDir).TrimEnd('\')
         if ($srcFull.StartsWith($dstFull, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -265,8 +328,7 @@ function Invoke-Uninstall {
 }
 
 function Invoke-Status {
-    $resolvedPattN = Find-PattNDir $PattNDir
-    $targetDir = Join-Path $resolvedPattN "bin\sni-spoofing"
+    $targetDir = $InstallDir
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Write-Output "=== Scheduled Task ==="
     if ($task) {
@@ -278,7 +340,7 @@ function Invoke-Status {
 
     Write-Output "`n=== Processes ==="
     $procs = Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe' OR Name = 'python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'bin\\sni-spoofing\\' }
+        Where-Object { $_.CommandLine -match '(?:ProgramData\\SNI-Spoofing|bin\\sni-spoofing)\\' }
     if ($procs) {
         foreach ($pr in $procs) {
             $gp = Get-Process -Id $pr.ProcessId -ErrorAction SilentlyContinue
@@ -314,8 +376,7 @@ function Invoke-Status {
 }
 
 function Invoke-Logs {
-    $resolvedPattN = Find-PattNDir $PattNDir
-    $logPath = Join-Path $resolvedPattN "bin\sni-spoofing\sni-spoofing.log"
+    $logPath = Join-Path $InstallDir "sni-spoofing.log"
     if (-not (Test-Path -LiteralPath $logPath)) {
         Write-Output "No log file yet at $logPath"
         return
@@ -329,7 +390,7 @@ function Invoke-Logs {
 
 function Show-Help {
 @"
-SNI-Spoofing Manager for PattN
+SNI-Spoofing Manager for PattN & v2rayN (C:\ProgramData\SNI-Spoofing)
 
 Usage:
   .\manage.ps1 <command> [options]
@@ -341,13 +402,13 @@ Commands:
   logs       Show recent sni-spoofing.log lines (-Tail N, -Follow)
   restart    Restart the Scheduled Task cleanly (Admin)
   config     Open config.json in Notepad (saving auto-reloads running engine)
-  fast-ping  Set PattN SpeedTestPageSize=500 & SpeedTestDelayInterval=0 (Admin, PattN closed)
+  fast-ping  Set SpeedTestPageSize=200 & SpeedTestDelayInterval=0 (Admin, client closed)
   help       Show this help message
 
 Options:
-  -PattNDir <path>  Explicit path to PattN folder (auto-detected by default)
+  -PattNDir <path>  Explicit path to PattN/v2rayN folder (auto-detected by default)
   -FastPing         Also apply fast-ping settings during 'install'
-  -Purge            Also delete bin\sni-spoofing during 'uninstall'
+  -Purge            Also delete C:\ProgramData\SNI-Spoofing during 'uninstall'
   -Tail <N>         Number of log lines (default 50)
   -Follow           Stream log updates live
 "@ | Write-Output
@@ -366,8 +427,7 @@ switch ($Command) {
         Invoke-Status
     }
     "config"    {
-        $resolvedPattN = Find-PattNDir $PattNDir
-        $cfgPath = Join-Path $resolvedPattN "bin\sni-spoofing\config.json"
+        $cfgPath = Join-Path $InstallDir "config.json"
         Write-Output "Opening $cfgPath (saving while active auto-reloads SNI-Spoofing)."
         Start-Process notepad.exe -ArgumentList "`"$cfgPath`""
     }

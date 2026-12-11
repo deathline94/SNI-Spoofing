@@ -10,11 +10,11 @@ import socket
 import threading
 
 try:
-    from .utils.network_tools import get_default_interface_ipv4
+    from .utils.network_tools import get_physical_interface_ipv4_and_index
     from .utils.packet_templates import ClientHelloMaker
     from .fake_tcp import FakeInjectiveConnection, FakeTcpInjector
 except ImportError:
-    from utils.network_tools import get_default_interface_ipv4
+    from utils.network_tools import get_physical_interface_ipv4_and_index
     from utils.packet_templates import ClientHelloMaker
     from fake_tcp import FakeInjectiveConnection, FakeTcpInjector
 
@@ -31,6 +31,7 @@ class SpoofConfig:
     connect_port: int
     fake_sni: bytes
     interface_ipv4: str
+    interface_index: int = 0
 
 
 def resolve_default_config_path() -> str:
@@ -51,7 +52,7 @@ def _validate_port(raw, field_name: str) -> int:
 
 
 def load_config(config_path: str) -> SpoofConfig:
-    with open(config_path, "r", encoding="utf-8") as f:
+    with open(config_path, "r", encoding="utf-8-sig") as f:
         cfg = json.load(f)
     if not isinstance(cfg, dict):
         raise ValueError("config.json must be a JSON object")
@@ -74,7 +75,7 @@ def load_config(config_path: str) -> SpoofConfig:
     if len(fake_sni) > 200:
         raise ValueError("FAKE_SNI must be <= 200 bytes")
 
-    interface_ipv4 = get_default_interface_ipv4(connect_ip)
+    interface_ipv4, interface_index = get_physical_interface_ipv4_and_index(connect_ip)
     return SpoofConfig(
         listen_host=listen_host,
         listen_port=listen_port,
@@ -82,6 +83,7 @@ def load_config(config_path: str) -> SpoofConfig:
         connect_port=connect_port,
         fake_sni=fake_sni,
         interface_ipv4=interface_ipv4,
+        interface_index=interface_index,
     )
 
 
@@ -204,6 +206,9 @@ async def handle(incoming_sock: socket.socket, incoming_remote_addr,
 
         outgoing_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         outgoing_sock.setblocking(False)
+        if cfg.interface_index > 0:
+            # IP_UNICAST_IF (31) forces traffic out the physical NIC, bypassing lower-metric TUN routes (e.g. singbox_tun).
+            outgoing_sock.setsockopt(socket.IPPROTO_IP, 31, socket.htonl(cfg.interface_index))
         outgoing_sock.bind((cfg.interface_ipv4, 0))
         _configure_keepalive(outgoing_sock)
 
@@ -335,12 +340,13 @@ def run_server(config_path: str) -> int:
     injector_thread = threading.Thread(target=fake_tcp_injector.run, daemon=True)
     injector_thread.start()
     logging.info(
-        "SNI-Spoofing listening on %s:%s -> %s:%s (iface=%s, fake_sni=%s)",
+        "SNI-Spoofing listening on %s:%s -> %s:%s (iface=%s idx=%s, fake_sni=%s)",
         cfg.listen_host,
         cfg.listen_port,
         cfg.connect_ip,
         cfg.connect_port,
         cfg.interface_ipv4,
+        cfg.interface_index,
         cfg.fake_sni.decode(errors="replace"),
     )
     try:
